@@ -12,6 +12,7 @@ Windows games, at home on your Mac.
 ## What it does
 
 - Sets up Steam for Windows for you, then shows your games in one simple library
+- **About this game** adds descriptions, genres, release dates, reviews and covers, even for games you add yourself
 - **Make it smooth** tries different frame limits while you play and keeps the steadiest one
 - Couch mode with controller support
 - Snapshots that copy a game with its mods and saves, so you can undo anything
