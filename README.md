@@ -4,7 +4,7 @@
 
 Windows games, at home on your Mac.
 
-**[Download Kida for Mac](https://github.com/1starxvi/kida/releases/latest/download/Kida.dmg)** (350 MB, Apple silicon, macOS 14 or later)
+**[Download Kida for Mac](https://github.com/1starxvi/kida/releases/latest/download/Kida.dmg)** or visit [kida.run](https://kida.run) (350 MB, Apple silicon, macOS 14 or later)
 
 > [!NOTE]
 > This is an early test version. Not every game runs, and very few have been tested so far.
@@ -15,13 +15,14 @@ Windows games, at home on your Mac.
 - **About this game** adds descriptions, genres, release dates, reviews and covers, even for games you add yourself
 - **Auto-fix** notices when a game closes too early, tries the known fixes one by one and keeps the one that works
 - **Will it run?** checks any Steam game before you install it and tells you why or why not
-- **Recipes** share your settings for a game as a link
+- **Setups** share your settings for a game as a link
 - **Living library** plays a short silent preview when you stop on a cover
 - **Make it smooth** tries different frame limits while you play and keeps the steadiest one
 - Couch mode with controller support
 - Snapshots that copy a game with its mods and saves, so you can undo anything
 - Mods from Thunderstore, clips of the last 30 seconds, live stats and session recaps
 - Shows the game you're playing on Discord
+- Updates itself: small downloads, only accepted when signed with Kida's own key, and it goes back to the old version if a new one doesn't start
 
 ## Opening it the first time
 
