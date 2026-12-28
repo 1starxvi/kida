@@ -17,5 +17,7 @@ Kida changes Wine's Mac driver and DXMT. The changes are in "our-changes", and t
 Wine, wine-staging and DXMT as used here is next to every download: https://github.com/1starxvi/kida/releases
 You may replace any of these libraries with your own build: they are ordinary files in Resources/engine.
 
+"Will it run?" uses the anti-cheat list of AreWeAntiCheatYet (MIT, https://areweanticheatyet.com) and ratings from ProtonDB (https://www.protondb.com).
+
 Steam is not included: it is downloaded from Valve during setup.
 Kida is not affiliated with or endorsed by Valve, Apple, Microsoft or Discord.

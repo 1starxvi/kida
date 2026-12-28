@@ -13,6 +13,10 @@ Windows games, at home on your Mac.
 
 - Sets up Steam for Windows for you, then shows your games in one simple library
 - **About this game** adds descriptions, genres, release dates, reviews and covers, even for games you add yourself
+- **Auto-fix** notices when a game closes too early, tries the known fixes one by one and keeps the one that works
+- **Will it run?** checks any Steam game before you install it and tells you why or why not
+- **Recipes** share your settings for a game as a link
+- **Living library** plays a short silent preview when you stop on a cover
 - **Make it smooth** tries different frame limits while you play and keeps the steadiest one
 - Couch mode with controller support
 - Snapshots that copy a game with its mods and saves, so you can undo anything
