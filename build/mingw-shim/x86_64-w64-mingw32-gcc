@@ -1,0 +1,6 @@
+#!/bin/sh
+# zig names objects .obj by default; wine's configure expects .o
+c=0; o=0; src=
+for a in "$@"; do case "$a" in -c) c=1;; -o*) o=1;; *.c) src=$a;; esac; done
+if [ $c = 1 ] && [ $o = 0 ] && [ -n "$src" ]; then set -- "$@" -o "$(basename "$src" .c).o"; fi
+exec python3 -m ziglang cc -target x86_64-windows-gnu "$@"

@@ -1,0 +1,94 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 2776e47..baed2b9 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,5 +1,9 @@
+ #include <stdatomic.h>
+ #include <dlfcn.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <time.h>
++#include <unistd.h>
+ #import <Cocoa/Cocoa.h>
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+@@ -1300,18 +1304,76 @@ _MTLBuffer_didModifyRange(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* Frame times for a launcher's dashboard: a ring of present times in a file mapped at $OVERDRIVE_STATS. */
++#define FRAME_STATS_RING 1024
++struct frame_stats {
++  uint32_t magic, pid;
++  _Atomic uint64_t count;
++  uint64_t time_ns[FRAME_STATS_RING];
++  _Atomic uint32_t live_limit; /* set by the launcher: 0 = as configured, UINT32_MAX = no limit, else frames per second */
++};
++
++/* Returns the shortest time a frame may stay on screen, given the configured one. */
++static double
++record_frame(double configured) {
++  static struct frame_stats *stats;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *path = getenv("OVERDRIVE_STATS");
++    int fd = path && *path ? open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
++    if (fd < 0)
++      return;
++    if (!ftruncate(fd, sizeof(struct frame_stats))) {
++      void *map = mmap(NULL, sizeof(struct frame_stats), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++      if (map != MAP_FAILED) {
++        memset(map, 0, sizeof(struct frame_stats));
++        ((struct frame_stats *)map)->pid = getpid();
++        ((struct frame_stats *)map)->magic = 0x4f445331;
++        stats = map;
++      }
++    }
++    close(fd);
++  });
++  if (!stats)
++    return configured;
++  uint32_t limit = atomic_load_explicit(&stats->live_limit, memory_order_relaxed);
++  if (limit && limit != UINT32_MAX) {
++    /* the display ignores minimum durations while the window is hidden, so keep time here too */
++    static uint64_t next;
++    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), step = 1000000000ull / limit;
++    if (next > now && next - now <= step) {
++      struct timespec rest = {0, (long)(next - now)};
++      nanosleep(&rest, NULL);
++      next += step;
++    } else
++      next = now + step;
++  }
++  uint64_t n = atomic_load_explicit(&stats->count, memory_order_relaxed);
++  stats->time_ns[n % FRAME_STATS_RING] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++  atomic_store_explicit(&stats->count, n + 1, memory_order_release);
++  return !limit ? configured : limit == UINT32_MAX ? 0 : 1.0 / limit;
++}
++
++static void
++present(id<MTLCommandBuffer> cmdbuf, id<MTLDrawable> drawable, double configured) {
++  double duration = record_frame(configured);
++  if (duration > 0)
++    [cmdbuf presentDrawable:drawable afterMinimumDuration:duration];
++  else
++    [cmdbuf presentDrawable:drawable];
++}
++
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawable(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
++  present((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg, 0);
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
+-                                   afterMinimumDuration:params->arg1];
++  present((id<MTLCommandBuffer>)params->handle, (id<MTLDrawable>)params->arg0, params->arg1);
+   return STATUS_SUCCESS;
+ }
+ 

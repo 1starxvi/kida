@@ -1,0 +1,21 @@
+Kida runs Windows games with these projects, included in Resources/engine:
+
+Wine 11.23 with the wine-staging patches   LGPL 2.1 or later   https://gitlab.winehq.org/wine/wine  https://gitlab.winehq.org/wine/wine-staging
+  (macOS build by Gcenx: https://github.com/Gcenx/macOS_Wine_builds)
+DXMT 0.81                                  LGPL 2.1 or later   https://github.com/3Shain/dxmt
+GStreamer and its plugins                  LGPL 2.1 or later   https://gitlab.freedesktop.org/gstreamer/gstreamer
+  (Kida leaves out the plugins that are GPL only: x264, x265, a52dec, dtsdec, dvdread, resindvd)
+FFmpeg (libav*)                            LGPL 2.1 or later   https://ffmpeg.org
+GnuTLS, Nettle, GMP, libidn2, libunistring LGPL                https://gnutls.org  https://gmplib.org
+MoltenVK and the Vulkan loader             Apache 2.0          https://github.com/KhronosGroup/MoltenVK
+FreeType                                   FreeType License    https://freetype.org
+SDL2                                       zlib                https://libsdl.org
+Wine Mono, Wine Gecko                      several, see their projects   https://gitlab.winehq.org/mono/wine-mono  https://gitlab.winehq.org/wine/wine-gecko
+Other small libraries ship with that Wine build under their own licenses.
+
+Kida changes Wine's Mac driver and DXMT. The changes are in "our-changes", and the full source code of
+Wine, wine-staging and DXMT as used here is next to every download: https://github.com/1starxvi/kida/releases
+You may replace any of these libraries with your own build: they are ordinary files in Resources/engine.
+
+Steam is not included: it is downloaded from Valve during setup.
+Kida is not affiliated with or endorsed by Valve, Apple, Microsoft or Discord.

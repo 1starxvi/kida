@@ -1,0 +1,62 @@
+diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+index 792518e..330a185 100644
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -491,7 +491,9 @@ void handle_signature_ps(
+         });
+       } else {
+         ctx.prologue.Add([=](IOHelper &io) -> llvm::Error {
+-          return io.InitializeInput(assigned_index, reg, mask);
++          return io.InitializeInput(
++            assigned_index, reg, mask, false, interpolation != air::Interpolation::flat
++          );
+         });
+       }
+     });
+diff --git a/src/airconv/nt/dxbc_io_helper.cpp b/src/airconv/nt/dxbc_io_helper.cpp
+index 624cba4..d0e334a 100644
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -122,7 +122,7 @@ IOHelper::StoreAtVec4ArrayMasked(llvm::Value *array, llvm::Value *index, llvm::V
+ };
+ 
+ llvm::Error
+-IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component) {
++IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, bool restore_nan) {
+   llvm::Value *arg = function->getArg(with_fnarg_at);
+ 
+   auto ToInt32 = [this](llvm::Value *Value) -> llvm::Expected<llvm::Value *> {
+@@ -164,6 +164,19 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
+       auto rcp_w = ir.CreateFDiv(air.getFloat(1.0f), w_component);
+       arg = ir.CreateInsertElement(arg, rcp_w, 3);
+     }
++    if (restore_nan) {
++      // Apple GPUs deliver +-FLT_MAX or +-Inf (depending on position and perspective) to the fragment shader when a
++      // varying is NaN or Inf at the vertices. D3D delivers NaN,
++      // and shaders rely on comparisons with it being false.
++      auto Bits = ToInt32(arg);
++      if (auto err = Bits.takeError())
++        return err;
++      auto Ty = (*Bits)->getType();
++      auto Magnitude = ir.CreateAnd(*Bits, llvm::ConstantInt::get(Ty, 0x7fffffff));
++      auto IsInvalid = ir.CreateICmpUGE(Magnitude, llvm::ConstantInt::get(Ty, 0x7f7fffff));
++      auto Restored = ir.CreateSelect(IsInvalid, llvm::ConstantInt::get(Ty, 0x7fc00000), *Bits);
++      return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), Restored, mask);
++    }
+     return StoreAtVec4ArrayMasked(io.input.ptr_float4, air.getInt(to_reg), arg, mask);
+   } else if (arg->getType()->getScalarType()->isHalfTy()) {
+       auto Int32Value = ToInt32(arg);
+diff --git a/src/airconv/nt/dxbc_io_helper.hpp b/src/airconv/nt/dxbc_io_helper.hpp
+index deeb400..eed57a2 100644
+--- a/src/airconv/nt/dxbc_io_helper.hpp
++++ b/src/airconv/nt/dxbc_io_helper.hpp
+@@ -20,7 +20,8 @@ public:
+   IOHelper(llvm::air::AIRBuilder &air, llvm::Function *function, air::AirType &types, io_binding_map &io_legacy);
+ 
+   llvm::Error InitializeInput(
+-      uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false
++      uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool InvertWComponent = false,
++      bool RestoreNaN = false
+   );
+ 
+   llvm::Error InitializeInterpolatedInput(
