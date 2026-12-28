@@ -1,0 +1,296 @@
+Controller layouts: remapping, dead zones, stick response and trigger range, read from kida-pad.conf in the prefix.
+
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -31,6 +31,7 @@
+ #include <stdio.h>
+ #include <unistd.h>
+ #include <sys/types.h>
++#include <sys/stat.h>
+ #include <dlfcn.h>
+ #ifdef HAVE_SDL_H
+ # include <SDL.h>
+@@ -54,6 +55,7 @@
+ #include "wine/unixlib.h"
+ 
+ #include "unix_private.h"
++#include "kida_pad.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -149,7 +151,10 @@
+     int effect_state[256];
+     LONG effect_flags;
+     int axis_offset;
++    struct kida_raw raw;
+ };
++
++static struct kida_layout kida_layout;
+ 
+ static inline struct sdl_device *impl_from_unix_device(struct unix_device *iface)
+ {
+@@ -865,59 +870,86 @@
+     return FALSE;
+ }
+ 
+-static BOOL set_report_from_controller_event(struct sdl_device *impl, SDL_Event *event)
++/* the whole state is worked out again each time, so a layout can change while buttons are held */
++static void kida_report_controller(struct sdl_device *impl)
+ {
++    static const int hid_buttons[KIDA_TARGETS] =
++    {
++        [SDL_CONTROLLER_BUTTON_A] = 0, [SDL_CONTROLLER_BUTTON_B] = 1, [SDL_CONTROLLER_BUTTON_X] = 2,
++        [SDL_CONTROLLER_BUTTON_Y] = 3, [SDL_CONTROLLER_BUTTON_LEFTSHOULDER] = 4,
++        [SDL_CONTROLLER_BUTTON_RIGHTSHOULDER] = 5, [SDL_CONTROLLER_BUTTON_BACK] = 6,
++        [SDL_CONTROLLER_BUTTON_START] = 7, [SDL_CONTROLLER_BUTTON_LEFTSTICK] = 8,
++        [SDL_CONTROLLER_BUTTON_RIGHTSTICK] = 9, [SDL_CONTROLLER_BUTTON_DPAD_UP] = 10,
++        [SDL_CONTROLLER_BUTTON_DPAD_RIGHT] = 11, [SDL_CONTROLLER_BUTTON_DPAD_DOWN] = 12,
++        [SDL_CONTROLLER_BUTTON_DPAD_LEFT] = 13, [SDL_CONTROLLER_BUTTON_GUIDE] = 16,
++    };
+     struct unix_device *iface = &impl->unix_device;
+     struct hid_device_state *state = &iface->hid_device_state;
++    struct kida_out out;
++    int i;
++
++    kida_layout_apply(&kida_layout, &impl->raw, &out);
++    for (i = 0; i < KIDA_TARGETS; i++) hid_device_set_button(iface, hid_buttons[i], out.button[i]);
++    hid_device_set_hatswitch_x(iface, 0, out.button[SDL_CONTROLLER_BUTTON_DPAD_RIGHT] - out.button[SDL_CONTROLLER_BUTTON_DPAD_LEFT]);
++    hid_device_set_hatswitch_y(iface, 0, out.button[SDL_CONTROLLER_BUTTON_DPAD_DOWN] - out.button[SDL_CONTROLLER_BUTTON_DPAD_UP]);
++    for (i = 0; i < 6; i++)
++    {
++        int value = out.axis[i];
++        if (i == SDL_CONTROLLER_AXIS_LEFTY || i == SDL_CONTROLLER_AXIS_RIGHTY) value = -value - 1; /* match XUSB / GIP protocol */
++        hid_device_set_abs_axis(iface, i, value);
++    }
++    bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++}
+ 
++/* Kida writes the layout for the running game into the prefix. A change is picked up within a quarter of a second. */
++static void kida_check_layout(void)
++{
++    static UINT last_ticks;
++    static struct stat last;
++    static BOOL known;
++    UINT ticks = pSDL_GetTicks();
++    struct sdl_device *impl;
++    struct stat st = {0};
++    const char *prefix;
++    char path[1024], line[128];
++    FILE *file;
++
++    if (known && ticks - last_ticks < 250) return;
++    last_ticks = ticks;
++    if (!known) kida_layout_reset(&kida_layout);
++    if (!(prefix = getenv("WINEPREFIX")) || snprintf(path, sizeof(path), "%s/kida-pad.conf", prefix) >= sizeof(path)) { known = TRUE; return; }
++    if (stat(path, &st)) memset(&st, 0, sizeof(st));
++    if (known && st.st_ino == last.st_ino && st.st_size == last.st_size && st.st_mtime == last.st_mtime) return;
++    known = TRUE;
++    last = st;
++
++    pthread_mutex_lock(&sdl_cs);
++    kida_layout_reset(&kida_layout);
++    if (st.st_ino && (file = fopen(path, "r")))
++    {
++        while (fgets(line, sizeof(line), file)) kida_layout_line(&kida_layout, line);
++        fclose(file);
++    }
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct sdl_device, unix_device.entry)
++        if (impl->sdl_controller && impl->started) kida_report_controller(impl);
++    pthread_mutex_unlock(&sdl_cs);
++}
++
++static BOOL set_report_from_controller_event(struct sdl_device *impl, SDL_Event *event)
++{
+     switch (event->type)
+     {
+         case SDL_CONTROLLERBUTTONDOWN:
+         case SDL_CONTROLLERBUTTONUP:
+-        {
+-            SDL_ControllerButtonEvent *ie = &event->cbutton;
+-            int button;
+-
+-            switch (ie->button)
+-            {
+-            case SDL_CONTROLLER_BUTTON_A: button = 0; break;
+-            case SDL_CONTROLLER_BUTTON_B: button = 1; break;
+-            case SDL_CONTROLLER_BUTTON_X: button = 2; break;
+-            case SDL_CONTROLLER_BUTTON_Y: button = 3; break;
+-            case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: button = 4; break;
+-            case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: button = 5; break;
+-            case SDL_CONTROLLER_BUTTON_BACK: button = 6; break;
+-            case SDL_CONTROLLER_BUTTON_START: button = 7; break;
+-            case SDL_CONTROLLER_BUTTON_LEFTSTICK: button = 8; break;
+-            case SDL_CONTROLLER_BUTTON_RIGHTSTICK: button = 9; break;
+-            case SDL_CONTROLLER_BUTTON_DPAD_UP: button = 10; break;
+-            case SDL_CONTROLLER_BUTTON_DPAD_DOWN: button = 12; break;
+-            case SDL_CONTROLLER_BUTTON_DPAD_LEFT: button = 13; break;
+-            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: button = 11; break;
+-            case SDL_CONTROLLER_BUTTON_GUIDE: button = 16; break;
+-            default: button = -1; break;
+-            }
+-
+-            if (button == -1) break;
+-            if (button == 10) hid_device_move_hatswitch(iface, 0, 0, ie->state ? -1 : +1);
+-            if (button == 12) hid_device_move_hatswitch(iface, 0, 0, ie->state ? +1 : -1);
+-            if (button == 13) hid_device_move_hatswitch(iface, 0, ie->state ? -1 : +1, 0);
+-            if (button == 11) hid_device_move_hatswitch(iface, 0, ie->state ? +1 : -1, 0);
+-            hid_device_set_button(iface, button, ie->state);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            if (event->cbutton.button >= KIDA_BUTTONS) break;
++            impl->raw.button[event->cbutton.button] = event->cbutton.state;
++            kida_report_controller(impl);
+             break;
+-        }
+         case SDL_CONTROLLERAXISMOTION:
+-        {
+-            SDL_ControllerAxisEvent *ie = &event->caxis;
+-
+-            if (ie->axis == SDL_CONTROLLER_AXIS_LEFTY || ie->axis == SDL_CONTROLLER_AXIS_RIGHTY)
+-                ie->value = -ie->value - 1; /* match XUSB / GIP protocol */
+-
+-            hid_device_set_abs_axis(iface, ie->axis, ie->value);
+-            bus_event_queue_input_report(&event_queue, iface, state->report_buf, state->report_len);
++            if (event->caxis.axis >= ARRAY_SIZE(impl->raw.axis)) break;
++            impl->raw.axis[event->caxis.axis] = event->caxis.value;
++            kida_report_controller(impl);
+             break;
+-        }
+         default:
+             ERR("TODO: Process Report (%x)\n",event->type);
+     }
+@@ -1202,6 +1234,7 @@
+ 
+     do
+     {
++        kida_check_layout();
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+         if (pSDL_WaitEventTimeout(&event, 10) != 0) process_device_event(&event);
+         else check_all_devices_effects_state();
+--- /dev/null
++++ b/dlls/winebus.sys/kida_pad.h
+@@ -0,0 +1,125 @@
++/* Controller layouts for Kida: remapping, dead zones, stick response and trigger range.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * Buttons use SDL's numbers (0-20). 21 and 22 are the left and right trigger, -1 is nothing.
++ * Numbers in the file are whole per mille values. Without a file nothing is changed. */
++
++#ifndef __KIDA_PAD_H
++#define __KIDA_PAD_H
++
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++#define KIDA_BUTTONS 21
++#define KIDA_LT 21
++#define KIDA_RT 22
++#define KIDA_SOURCES 23
++#define KIDA_TARGETS 15 /* what an Xbox controller has: SDL buttons 0-14 */
++
++struct kida_stick { int dead, outer, sense, flip_x, flip_y; };
++struct kida_trigger { int start, end; };
++struct kida_layout
++{
++    int map[KIDA_SOURCES];
++    struct kida_stick stick[2];
++    struct kida_trigger trigger[2];
++    int swap;
++};
++struct kida_raw { unsigned char button[KIDA_BUTTONS]; int axis[6]; unsigned char pressed[2]; };
++struct kida_out { unsigned char button[KIDA_TARGETS]; int axis[6]; };
++
++static inline void kida_layout_reset( struct kida_layout *l )
++{
++    int i;
++    memset( l, 0, sizeof(*l) );
++    for (i = 0; i < KIDA_SOURCES; i++) l->map[i] = i < KIDA_TARGETS || i >= KIDA_LT ? i : -1;
++    for (i = 0; i < 2; i++) { l->stick[i].outer = l->stick[i].sense = 1000; l->trigger[i].end = 1000; }
++}
++
++static inline int kida_clamp( int v, int lo, int hi ) { return v < lo ? lo : v > hi ? hi : v; }
++
++/* Every value is brought into a safe range, and lines that make no sense are skipped. */
++static inline void kida_layout_line( struct kida_layout *l, const char *line )
++{
++    int a, b, c, d, e, f;
++    if (sscanf( line, "map %d %d", &a, &b ) == 2)
++    {
++        if (a >= 0 && a < KIDA_SOURCES && (b == -1 || (b >= 0 && b < KIDA_TARGETS) || b == KIDA_LT || b == KIDA_RT)) l->map[a] = b;
++    }
++    else if (sscanf( line, "stick %d %d %d %d %d %d", &a, &b, &c, &d, &e, &f ) == 6)
++    {
++        if (a < 0 || a > 1) return;
++        l->stick[a].dead = kida_clamp( b, 0, 900 );
++        l->stick[a].outer = kida_clamp( c, l->stick[a].dead + 50, 1000 );
++        l->stick[a].sense = kida_clamp( d, 250, 4000 );
++        l->stick[a].flip_x = !!e; l->stick[a].flip_y = !!f;
++    }
++    else if (sscanf( line, "trigger %d %d %d", &a, &b, &c ) == 3)
++    {
++        if (a < 0 || a > 1) return;
++        l->trigger[a].start = kida_clamp( b, 0, 900 );
++        l->trigger[a].end = kida_clamp( c, l->trigger[a].start + 50, 1000 );
++    }
++    else if (sscanf( line, "swap %d", &a ) == 1) l->swap = !!a;
++}
++
++static inline void kida_stick_apply( const struct kida_stick *s, int x, int y, int *ox, int *oy )
++{
++    if (s->dead || s->outer != 1000 || s->sense != 1000)
++    {
++        double m = sqrt( (double)x * x + (double)y * y ) / 32767.0, t;
++        double lo = s->dead / 1000.0, hi = s->outer / 1000.0;
++        if (m <= lo || m == 0) x = y = 0;
++        else
++        {
++            t = (m - lo) / (hi - lo);
++            /* corners reach past 1 on many sticks, and stay as they are */
++            t = t < 1 ? pow( t, 1000.0 / s->sense ) : m > 1 ? m : 1;
++            x = kida_clamp( (int)lround( x / m * t ), -32768, 32767 );
++            y = kida_clamp( (int)lround( y / m * t ), -32768, 32767 );
++        }
++    }
++    *ox = s->flip_x ? kida_clamp( -x, -32768, 32767 ) : x;
++    *oy = s->flip_y ? kida_clamp( -y, -32768, 32767 ) : y;
++}
++
++static inline int kida_trigger_apply( const struct kida_trigger *t, int v )
++{
++    double lo = t->start * 32.767, hi = t->end * 32.767;
++    if (!t->start && t->end == 1000) return v;
++    return kida_clamp( (int)lround( (v - lo) / (hi - lo) * 32767 ), 0, 32767 );
++}
++
++/* What the game gets to see. Axes: left x, left y, right x, right y, left trigger, right trigger. */
++static inline void kida_layout_apply( const struct kida_layout *l, struct kida_raw *in, struct kida_out *out )
++{
++    int i, t, side;
++    memset( out, 0, sizeof(*out) );
++    for (i = 0; i < 2; i++)
++    {
++        side = l->swap ? !i : i;
++        kida_stick_apply( &l->stick[i], in->axis[2 * i], in->axis[2 * i + 1], &out->axis[2 * side], &out->axis[2 * side + 1] );
++    }
++    for (i = 0; i < KIDA_BUTTONS; i++)
++    {
++        if (!in->button[i] || (t = l->map[i]) < 0) continue;
++        if (t >= KIDA_LT) out->axis[4 + t - KIDA_LT] = 32767;
++        else out->button[t] = 1;
++    }
++    for (i = 0; i < 2; i++)
++    {
++        int v = kida_trigger_apply( &l->trigger[i], in->axis[4 + i] );
++        /* as a button: on at half way, off again a little below, so it doesn't flutter */
++        in->pressed[i] = v >= (in->pressed[i] ? 13107 : 16384);
++        if ((t = l->map[KIDA_LT + i]) < 0) continue;
++        if (t >= KIDA_LT) { if (v > out->axis[4 + t - KIDA_LT]) out->axis[4 + t - KIDA_LT] = v; }
++        else if (in->pressed[i]) out->button[t] = 1;
++    }
++}
++
++#endif

@@ -18,9 +18,11 @@ Windows games, at home on your Mac.
 - **Setups** share your settings for a game as a link
 - **Living library** plays a short silent preview when you stop on a cover
 - **Make it smooth** tries different frame limits while you play and keeps the steadiest one
+- **Controller layouts** for each game: change buttons, dead zones, sensitivity and triggers, test and calibrate your controller, and let Kida switch layouts by itself
+- **Quick launcher**: press Control-Option-K anywhere, type a game and press Return
 - Couch mode with controller support
 - Snapshots that copy a game with its mods and saves, so you can undo anything
-- Mods from Thunderstore, clips of the last 30 seconds, live stats and session recaps
+- Mods from Thunderstore with mod profiles, clips of the last 30 seconds, live stats and session recaps
 - Shows the game you're playing on Discord
 - Updates itself: small downloads, only accepted when signed with Kida's own key, and it goes back to the old version if a new one doesn't start
 
@@ -43,6 +45,7 @@ Kida runs games with [Wine](https://www.winehq.org) and [DXMT](https://github.co
 | [`0001-winemac-dxmt-interface.patch`](changes/0001-winemac-dxmt-interface.patch) | Wine 11.23: lets DXMT draw into Wine's windows |
 | [`0002-dxmt-restore-nan-varyings.patch`](changes/0002-dxmt-restore-nan-varyings.patch) | DXMT 0.81: fixes some color issues |
 | [`0003-dxmt-frame-stats.patch`](changes/0003-dxmt-frame-stats.patch) | DXMT 0.81: live frame stats and frame limit |
+| [`0004-winebus-controller-layouts.patch`](changes/0004-winebus-controller-layouts.patch) | Wine 11.23: controller layouts |
 
 The complete source code for Wine, wine-staging and DXMT is attached to every [release](https://github.com/1starxvi/kida/releases). The `build` folder has the scripts used to build the changed parts. All licenses are in [`NOTICES.txt`](NOTICES.txt) and inside the app. Kida's own app code isn't published here.
 
