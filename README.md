@@ -28,7 +28,7 @@ Windows games, at home on your Mac.
 
 ## Kida+
 
-The extras: living covers, clips, recaps, mod profiles and unlimited controller layouts with one for each game. They are free for everyone during early access. Later, Kida+ will be a one-time purchase. Everything that makes games run stays free.
+The extras: living covers, clips, recaps, mod profiles and unlimited controller layouts with one for each game. They are free for everyone during early access. After that, [Kida+](https://kida.run/plus/) is a one-time purchase. You can already get it to support Kida. Everything that makes games run stays free.
 
 ## Opening it the first time
 
