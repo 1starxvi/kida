@@ -26,6 +26,10 @@ Windows games, at home on your Mac.
 - Shows the game you're playing on Discord
 - Updates itself: small downloads, only accepted when signed with Kida's own key, and it goes back to the old version if a new one doesn't start
 
+## Kida+
+
+The extras: living covers, clips, recaps, mod profiles and unlimited controller layouts with one for each game. They are free for everyone during early access. Later, Kida+ will be a one-time purchase. Everything that makes games run stays free.
+
 ## Opening it the first time
 
 Apple hasn't checked this app yet, so your Mac will warn you.
