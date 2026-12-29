@@ -1,0 +1,1280 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -16,6 +16,47 @@
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ #include "../airconv_thunks.h"
++#include "ahead.h"
++
++/* A stopwatch for shaders, only when $KIDA_SHADER_LOG names a file. One line per event:
++ * A arrived from the game, T translated, U function made, P pipeline built by Apple's compiler, F slow frame. Times in ms. */
++#include <CommonCrypto/CommonDigest.h>
++#include <pthread.h>
++#include <stdarg.h>
++static FILE *shader_log;
++static pthread_mutex_t shader_log_lock = PTHREAD_MUTEX_INITIALIZER;
++bool
++shader_log_on(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *path = getenv("KIDA_SHADER_LOG");
++    if (path && *path && (shader_log = fopen(path, "a")))
++      fprintf(shader_log, "S %.1f pid %d\n", clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6, getpid());
++  });
++  return shader_log != NULL;
++}
++double
++now_ms(void) {
++  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
++}
++void
++shader_note(char kind, double start, const char *format, ...) {
++  double end = now_ms();
++  va_list args;
++  va_start(args, format);
++  pthread_mutex_lock(&shader_log_lock);
++  fprintf(shader_log, "%c %.2f %.2f ", kind, start, end - start);
++  vfprintf(shader_log, format, args);
++  fputc('\n', shader_log);
++  if (kind == 'F')
++    fflush(shader_log);
++  pthread_mutex_unlock(&shader_log_lock);
++  va_end(args);
++}
++static const char *
++function_name(obj_handle_t f) {
++  return f ? [[(id<MTLFunction>)f name] UTF8String] : "-";
++}
+ 
+ typedef int NTSTATUS;
+ #define STATUS_SUCCESS 0
+@@ -353,7 +394,11 @@
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
+   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
++  double t = shader_log_on() ? now_ms() : 0;
+   params->ret = (obj_handle_t)[library newFunctionWithName:name];
++  ahead_function((char *)params->arg, (id<MTLFunction>)params->ret);
++  if (t)
++    shader_note('U', t, "%s", (char *)params->arg);
+   [name release];
+   return STATUS_SUCCESS;
+ }
+@@ -372,13 +417,9 @@
+   return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS
+-_MTLDevice_newComputePipelineState(void *obj) {
+-  struct unixcall_mtldevice_newcomputepso *params = obj;
+-  id<MTLDevice> device = (id<MTLDevice>)params->device;
+-  const struct WMTComputePipelineInfo *info = params->info.ptr;
++MTLComputePipelineDescriptor *
++compute_pipeline_descriptor(const struct WMTComputePipelineInfo *info) {
+   MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
+-  NSError *err = NULL;
+   descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
+   descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+@@ -386,13 +427,28 @@
+     if (info->immutable_buffers & (1 << i))
+       descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+   }
++  return descriptor;
++}
++
++static NTSTATUS
++_MTLDevice_newComputePipelineState(void *obj) {
++  struct unixcall_mtldevice_newcomputepso *params = obj;
++  id<MTLDevice> device = (id<MTLDevice>)params->device;
++  const struct WMTComputePipelineInfo *info = params->info.ptr;
++  MTLComputePipelineDescriptor *descriptor = compute_pipeline_descriptor(info);
++  NSError *err = NULL;
+   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                     count:info->num_binary_archives_for_lookup];
+   MTLPipelineOption options =
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
++  double t = shader_log_on() ? now_ms() : 0;
++  ahead_urgent(1);
+   params->ret_pso =
+       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
++  ahead_urgent(-1);
++  if (t)
++    shader_note('P', t, "c %s", function_name(info->compute_function));
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+@@ -522,10 +578,8 @@
+ 
+ #endif
+ 
+-static NTSTATUS
+-_MTLDevice_newRenderPipelineState(void *obj) {
+-  struct unixcall_mtldevice_newrenderpso *params = obj;
+-  const struct WMTRenderPipelineInfo *info = params->info.ptr;
++MTLRenderPipelineDescriptor *
++render_pipeline_descriptor(const struct WMTRenderPipelineInfo *info) {
+   MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+ 
+   for (unsigned i = 0; i < 8; i++) {
+@@ -567,17 +621,30 @@
+   descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
+   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
++  return descriptor;
++}
+ 
++static NTSTATUS
++_MTLDevice_newRenderPipelineState(void *obj) {
++  struct unixcall_mtldevice_newrenderpso *params = obj;
++  const struct WMTRenderPipelineInfo *info = params->info.ptr;
++  ahead_render_pipeline(info);
++  MTLRenderPipelineDescriptor *descriptor = render_pipeline_descriptor(info);
+   if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                     count:info->num_binary_archives_for_lookup];
+   NSError *err = NULL;
+   MTLPipelineOption options =
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
++  double t = shader_log_on() ? now_ms() : 0;
++  ahead_urgent(1);
+   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
+                                                                                               options:options
+                                                                                            reflection:nil
+                                                                                                 error:&err];
++  ahead_urgent(-1);
++  if (t)
++    shader_note('P', t, "r %s %s", function_name(info->vertex_function), function_name(info->fragment_function));
+   params->ret_error = (obj_handle_t)[err retain];
+   if (!err && info->binary_archive_for_serialization) {
+     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+@@ -645,10 +712,13 @@
+   }
+ #endif
+   NSError *err = NULL;
++  double t = shader_log_on() ? now_ms() : 0;
+   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                                                   options:options
+                                                                                                reflection:nil
+                                                                                                     error:&err];
++  if (t)
++    shader_note('P', t, "m %s %s", function_name(info->mesh_function), function_name(info->fragment_function));
+   params->ret_error = (obj_handle_t)[err retain];
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+@@ -1356,6 +1426,13 @@
+ 
+ static void
+ present(id<MTLCommandBuffer> cmdbuf, id<MTLDrawable> drawable, double configured) {
++  if (shader_log_on()) {
++    static double last;
++    double t = now_ms();
++    if (last && t - last > 25)
++      shader_note('F', last, "");
++    last = t;
++  }
+   double duration = record_frame(configured);
+   if (duration > 0)
+     [cmdbuf presentDrawable:drawable afterMinimumDuration:duration];
+@@ -1803,8 +1880,16 @@
+ thunk_SM50Initialize(void *args) {
+   struct sm50_initialize_params *params = args;
+ 
++  double t = shader_log_on() ? now_ms() : 0;
+   params->ret =
+       SM50Initialize(params->bytecode, params->bytecode_size, params->shader, params->reflection, params->error);
++  if (!params->ret)
++    ahead_shader(*params->shader, params->bytecode, params->bytecode_size);
++  if (t) {
++    unsigned char h[CC_SHA1_DIGEST_LENGTH];
++    CC_SHA1(params->bytecode, (CC_LONG)params->bytecode_size, h);
++    shader_note('A', t, "%02x%02x%02x%02x %zu", h[0], h[1], h[2], h[3], (size_t)params->bytecode_size);
++  }
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -1813,6 +1898,7 @@
+ thunk_SM50Destroy(void *args) {
+   struct sm50_destroy_params *params = args;
+ 
++  ahead_shader_gone(params->shader);
+   SM50Destroy(params->shader);
+ 
+   return STATUS_SUCCESS;
+@@ -1822,7 +1908,16 @@
+ thunk_SM50Compile(void *args) {
+   struct sm50_compile_params *params = args;
+ 
++  double t = shader_log_on() ? now_ms() : 0;
++  if (ahead_translation(params->shader, params->args, params->func_name, params->bitcode)) {
++    params->ret = 0;
++    return STATUS_SUCCESS;
++  }
++  ahead_urgent(1);
+   params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error);
++  ahead_urgent(-1);
++  if (t)
++    shader_note('T', t, "%s", params->func_name);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -1943,6 +2038,8 @@
+       UInt32ToPtr(params->bytecode), params->bytecode_size, UInt32ToPtr(params->shader),
+       UInt32ToPtr(params->reflection), UInt32ToPtr(params->error)
+   );
++  if (!params->ret)
++    ahead_shader(*(sm50_shader_t *)UInt32ToPtr(params->shader), UInt32ToPtr(params->bytecode), params->bytecode_size);
+ 
+   return STATUS_SUCCESS;
+ }
+@@ -2151,10 +2248,13 @@
+   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->args);
+   sm50_compilation_argument32_convert(&first_arg, args32);
+ 
+-  params->ret = SM50Compile(
+-      params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
+-      UInt32ToPtr(params->error)
+-  );
++  if (ahead_translation(params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode)))
++    params->ret = 0;
++  else
++    params->ret = SM50Compile(
++        params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
++        UInt32ToPtr(params->error)
++    );
+ 
+   sm50_compilation_argument32_free(&first_arg);
+ 
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index f5a36e7..050bdbb 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -2,6 +2,7 @@
+ #include "sqlite3.h"
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
++#include "ahead.h"
+ 
+ @interface CacheReader : NSObject
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
+@@ -56,6 +57,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+       return nil;
+     }
+ 
++    sqlite3_busy_timeout(_db, 2000);
+     NSString *sqlGet = [NSString stringWithFormat:@"SELECT value FROM %@ WHERE key = ?;", tableName];
+     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+       NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(_db));
+@@ -143,6 +145,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
+     flock(fd, LOCK_UN);
+     close(fd);
+ 
++    sqlite3_busy_timeout(_db, 2000); /* ahead.c writes here too */
++    ahead_cache_opened(dbPath, version);
+     NSString *sqlSet = [NSString stringWithFormat:@"INSERT OR REPLACE INTO %@ (key, value) VALUES (?, ?);", tableName];
+     if (sqlite3_prepare_v2(_db, sqlSet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
+       NSLog(@"[CacheWriter] Failed to prepare INSERT: %s", sqlite3_errmsg(_db));
+--- /dev/null
++++ b/src/winemetal/unix/ahead.c
+@@ -0,0 +1,971 @@
++#include "ahead.h"
++#include "sqlite3.h"
++#include <CommonCrypto/CommonDigest.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <unistd.h>
++#include <limits.h>
++#include <sys/file.h>
++#include <sys/sysctl.h>
++
++/* File format, one record per line. Bump the version when names or structs change meaning.
++ *   V <shader sha1> <name> <arguments>       a translation
++ *   R <vertex name> <fragment name|-> <hex>  a render pipeline (WMTRenderPipelineInfo without its pointers) */
++#define HEADER "kida-recipes 1"
++#define MAX_RECIPES 60000
++#define MAX_ELEMENTS 32
++
++enum state { WAITING, QUEUED, RUNNING, DONE, TAKEN };
++
++@interface Variant : NSObject {
++@public
++  NSString *name, *args, *sha;
++  enum state state;
++  sm50_bitcode_t bitcode;
++  id<MTLFunction> function;
++  NSMutableArray *pipelines;
++  bool compute, multiple;
++}
++@end
++@implementation Variant
++@end
++
++@interface Pipeline : NSObject {
++@public
++  Variant *vertex, *fragment;
++  struct WMTRenderPipelineInfo info;
++  enum state state;
++}
++@end
++@implementation Pipeline
++@end
++
++@interface Code : NSObject {
++@public
++  NSData *bytes;
++  NSMutableArray *variants;
++}
++@end
++@implementation Code
++@end
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t more = PTHREAD_COND_INITIALIZER, changed = PTHREAD_COND_INITIALIZER;
++static NSMutableDictionary *variants;    /* name -> Variant */
++static NSMutableDictionary *by_shader;   /* sha1 hex -> [Variant] */
++static NSMutableDictionary *pipelines;   /* recipe line -> Pipeline */
++static NSMutableDictionary *shader_shas; /* sm50 pointer -> sha1 hex */
++static NSMutableSet *seen;  /* lines read from any list */
++static NSMutableSet *noted; /* lines in this Mac's own list: what the game really used */
++static NSMutableArray *codes, *builds;
++static FILE *file;
++static NSString *cache_path;
++static uint64_t cache_version;
++static struct SM50_SHADER_COMMON_DATA common;
++static bool plain_compute = true;
++static int urgent; /* draws waiting for a shader right now: nothing new starts meanwhile */
++static id<MTLDevice> device;
++static bool watching; /* only notes what the game uses; prepares nothing */
++
++/* The game matters more than the head start. If the lock stays taken (a fault inside it is swallowed by Wine's
++ * system call handler and never lets go), stop helping instead of holding up every draw. */
++static _Atomic bool off;
++
++static bool
++take(void) {
++  if (off)
++    return false;
++  if (!pthread_mutex_trylock(&lock))
++    return true;
++  double start = now_ms();
++  while (!off && now_ms() - start < 2000) {
++    usleep(100);
++    if (!pthread_mutex_trylock(&lock))
++      return true;
++  }
++  if (!atomic_exchange(&off, true) && shader_log_on())
++    shader_note('X', start, "gave up: the lock is stuck");
++  return false;
++}
++
++/* waits, with the lock held, while a worker is busy with this one */
++static void
++wait_for(const int *state, int running) {
++  struct timespec most = {5, 0};
++  while (*state == running)
++    if (pthread_cond_timedwait_relative_np(&changed, &lock, &most))
++      break;
++}
++
++/* ---- small helpers ---- */
++
++static NSString *
++hex(const void *data, size_t size) {
++  static const char digits[] = "0123456789abcdef";
++  char *s = malloc(size * 2);
++  for (size_t i = 0; i < size; i++) {
++    s[i * 2] = digits[((const uint8_t *)data)[i] >> 4];
++    s[i * 2 + 1] = digits[((const uint8_t *)data)[i] & 15];
++  }
++  return [[[NSString alloc] initWithBytesNoCopy:s length:size * 2 encoding:NSASCIIStringEncoding freeWhenDone:YES] autorelease];
++}
++
++static bool
++unhex(NSString *text, void *out, size_t size) {
++  const char *s = text.UTF8String;
++  if (!s || strlen(s) != size * 2)
++    return false;
++  for (size_t i = 0; i < size; i++) {
++    char pair[3] = {s[i * 2], s[i * 2 + 1], 0}, *end;
++    ((uint8_t *)out)[i] = strtoul(pair, &end, 16);
++    if (*end || !isxdigit(pair[0]))
++      return false;
++  }
++  return true;
++}
++
++/* "vs_" + first 8 of the shader's sha1 + "_" + 40 digits: a name DXMT gives to a game's shader, not to its own helpers */
++static bool
++plain_name(NSString *name) {
++  NSUInteger n = name.length;
++  if (n != 52 || !([name hasPrefix:@"vs_"] || [name hasPrefix:@"ps_"] || [name hasPrefix:@"cs_"]))
++    return false;
++  static NSCharacterSet *other;
++  if (!other)
++    other = [[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef_"] invertedSet] retain];
++  return [name characterAtIndex:11] == '_' && [[name substringFromIndex:3] rangeOfCharacterFromSet:other].location == NSNotFound;
++}
++
++/* ---- arguments <-> text ---- */
++
++static NSString *
++write_args(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *arg) {
++  NSMutableString *s = [NSMutableString string];
++  for (; arg; arg = arg->next) {
++    switch (arg->type) {
++    case SM50_SHADER_COMMON: {
++      const struct SM50_SHADER_COMMON_DATA *d = (void *)arg;
++      [s appendFormat:@" C %u %u", d->metal_version, d->flags];
++      break;
++    }
++    case SM50_SHADER_PSO_PIXEL_SHADER: {
++      const struct SM50_SHADER_PSO_PIXEL_SHADER_DATA *d = (void *)arg;
++      [s appendFormat:@" P %u %u %u %u", d->sample_mask, d->dual_source_blending, d->disable_depth_output, d->unorm_output_reg_mask];
++      break; /* DXMT 0.81 always leaves pixel_formats empty */
++    }
++    case SM50_SHADER_IA_INPUT_LAYOUT: {
++      const struct SM50_SHADER_IA_INPUT_LAYOUT_DATA *d = (void *)arg;
++      if (d->num_elements > MAX_ELEMENTS)
++        return nil;
++      [s appendFormat:@" I %u %u", d->slot_mask, d->num_elements];
++      for (unsigned i = 0; i < d->num_elements; i++) {
++        const struct SM50_IA_INPUT_ELEMENT *e = &d->elements[i];
++        [s appendFormat:@" %u %u %u %u %u %u", e->reg, e->slot, e->aligned_byte_offset, e->format, e->step_function, e->step_rate];
++      }
++      break;
++    }
++    case SM50_SHADER_GS_PASS_THROUGH: {
++      const struct SM50_SHADER_GS_PASS_THROUGH_DATA *d = (void *)arg;
++      [s appendFormat:@" G %u %u", d->DataEncoded, d->RasterizationDisabled];
++      break;
++    }
++    case SM50_SHADER_ARGUMENT_TYPE_MAX: /* the 32-bit path starts with an empty one */
++      break;
++    default:
++      return nil;
++    }
++  }
++  return s;
++}
++
++struct args {
++  struct SM50_SHADER_COMMON_DATA common;
++  struct SM50_SHADER_PSO_PIXEL_SHADER_DATA pixel;
++  struct SM50_SHADER_IA_INPUT_LAYOUT_DATA layout;
++  struct SM50_SHADER_GS_PASS_THROUGH_DATA pass;
++  struct SM50_IA_INPUT_ELEMENT elements[MAX_ELEMENTS];
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *first;
++};
++
++static bool
++read_args(NSString *text, struct args *a) {
++  memset(a, 0, sizeof(*a));
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA **link = &a->first;
++  const char *s = text.UTF8String;
++#define NUMBER(limit) ({ char *e; unsigned long v = strtoul(s, &e, 10); if (e == s || v > (limit)) return false; s = e; (uint32_t)v; })
++#define LINK(member, kind)                                                                                             \
++  if (a->member.type)                                                                                                  \
++    return false;                                                                                                      \
++  a->member.type = kind;                                                                                               \
++  *link = (void *)&a->member;                                                                                          \
++  link = (void *)&a->member.next;
++  for (;;) {
++    while (*s == ' ')
++      s++;
++    switch (*s ? *s++ : 0) {
++    case 0:
++      return a->common.type != 0;
++    case 'C':
++      LINK(common, SM50_SHADER_COMMON)
++      a->common.metal_version = NUMBER(1000);
++      a->common.flags = NUMBER(3);
++      break;
++    case 'P':
++      LINK(pixel, SM50_SHADER_PSO_PIXEL_SHADER)
++      a->pixel.sample_mask = NUMBER(UINT32_MAX);
++      a->pixel.dual_source_blending = NUMBER(1);
++      a->pixel.disable_depth_output = NUMBER(1);
++      a->pixel.unorm_output_reg_mask = NUMBER(255);
++      break;
++    case 'I':
++      LINK(layout, SM50_SHADER_IA_INPUT_LAYOUT)
++      a->layout.slot_mask = NUMBER(UINT32_MAX);
++      a->layout.num_elements = NUMBER(MAX_ELEMENTS);
++      a->layout.elements = a->elements;
++      for (unsigned i = 0; i < a->layout.num_elements; i++) {
++        struct SM50_IA_INPUT_ELEMENT *e = &a->elements[i];
++        e->reg = NUMBER(UINT32_MAX);
++        if (e->reg != UINT32_MAX && e->reg > 31)
++          return false;
++        e->slot = NUMBER(31);
++        e->aligned_byte_offset = NUMBER(65535);
++        e->format = NUMBER(255);
++        e->step_function = NUMBER(1);
++        e->step_rate = NUMBER(INT32_MAX);
++      }
++      break;
++    case 'G':
++      LINK(pass, SM50_SHADER_GS_PASS_THROUGH)
++      a->pass.DataEncoded = NUMBER(UINT32_MAX);
++      a->pass.RasterizationDisabled = NUMBER(1);
++      break;
++    default:
++      return false;
++    }
++  }
++#undef LINK
++#undef NUMBER
++}
++
++/* ---- recipes ---- */
++
++static Variant *
++add_variant(NSString *sha, NSString *name, NSString *args) {
++  Variant *v = [[Variant alloc] init];
++  v->name = [name copy];
++  v->args = [args copy];
++  v->sha = [sha copy];
++  v->pipelines = [[NSMutableArray alloc] init];
++  variants[name] = v;
++  if (sha) {
++    if (!by_shader[sha])
++      by_shader[sha] = [NSMutableArray array];
++    [by_shader[sha] addObject:v];
++  }
++  return [v autorelease];
++}
++
++static Pipeline *
++add_pipeline(NSString *line, const struct WMTRenderPipelineInfo *info, NSString *vertex, NSString *fragment) {
++  Pipeline *p = [[[Pipeline alloc] init] autorelease];
++  p->info = *info;
++  p->vertex = [variants[vertex] retain];
++  p->fragment = [variants[fragment] retain];
++  pipelines[line] = p;
++  if (!p->vertex || (fragment && !p->fragment))
++    p->state = TAKEN; /* a part is unknown: nothing to build ahead */
++  else {
++    [p->vertex->pipelines addObject:p];
++    if (p->fragment) /* shadows and depth have none */
++      [p->fragment->pipelines addObject:p];
++  }
++  return p;
++}
++
++/* only the settings: no pointers, and no filler bytes, which differ from run to run */
++static struct WMTRenderPipelineInfo
++settings(const struct WMTRenderPipelineInfo *from) {
++  struct WMTRenderPipelineInfo to;
++  memset(&to, 0, sizeof(to));
++#define COPY(field) to.field = from->field;
++  for (int i = 0; i < 8; i++) {
++    COPY(colors[i].pixel_format)
++    COPY(colors[i].rgb_blend_operation)
++    COPY(colors[i].alpha_blend_operation)
++    COPY(colors[i].src_rgb_blend_factor)
++    COPY(colors[i].dst_rgb_blend_factor)
++    COPY(colors[i].src_alpha_blend_factor)
++    COPY(colors[i].dst_alpha_blend_factor)
++    COPY(colors[i].write_mask)
++    COPY(colors[i].blending_enabled)
++  }
++  COPY(alpha_to_coverage_enabled)
++  COPY(logic_operation_enabled)
++  COPY(logic_operation)
++  COPY(rasterization_enabled)
++  COPY(raster_sample_count)
++  COPY(depth_pixel_format)
++  COPY(stencil_pixel_format)
++  COPY(immutable_vertex_buffers)
++  COPY(immutable_fragment_buffers)
++  COPY(input_primitive_topology)
++  COPY(tessellation_partition_mode)
++  COPY(max_tessellation_factor)
++  COPY(tessellation_output_winding_order)
++  COPY(tessellation_factor_step)
++  COPY(support_indirect_command_buffers)
++#undef COPY
++  return to;
++}
++
++static void
++note(NSString *line) {
++  if (!file || noted.count > MAX_RECIPES || [noted containsObject:line])
++    return;
++  [noted addObject:line];
++  fprintf(file, "%s\n", line.UTF8String);
++  fflush(file);
++}
++
++/* A list can come from another Mac or be damaged, so nothing in it is taken on trust. */
++
++/* DXMT names a shader after its settings (src/d3d11/d3d11_shader.cpp): do these settings give this name?
++ * Otherwise a wrong translation could land in the cache under a real shader's name. */
++static bool
++name_fits(NSString *name, const struct args *a) {
++  uint8_t layout[8 + sizeof(uint32_t) * 2 + sizeof(a->elements)], digest[20], wanted[20];
++  if (!unhex([name substringFromIndex:12], wanted, 20))
++    return false;
++  bool vertex = [name hasPrefix:@"vs_"], pixel = [name hasPrefix:@"ps_"];
++  if (!!a->pixel.type != pixel || !!a->pass.type != vertex || (a->layout.type && !vertex))
++    return false;
++  for (int wide = 1; wide >= 0; wide--) { /* the count takes 8 bytes in a 64-bit game and 4 in a 32-bit one */
++    CC_SHA1_CTX c;
++    CC_SHA1_Init(&c);
++    uint32_t flags = a->common.flags;
++    CC_SHA1_Update(&c, &flags, 4);
++    if (pixel) {
++      uint32_t mask = a->pixel.sample_mask, unorm = a->pixel.unorm_output_reg_mask;
++      uint8_t dual = a->pixel.dual_source_blending, depth = a->pixel.disable_depth_output;
++      CC_SHA1_Update(&c, &mask, 4);
++      CC_SHA1_Update(&c, &unorm, 4);
++      CC_SHA1_Update(&c, &dual, 1);
++      CC_SHA1_Update(&c, &depth, 1);
++    }
++    if (vertex) {
++      uint32_t data = a->pass.DataEncoded;
++      uint8_t off = a->pass.RasterizationDisabled;
++      CC_SHA1_Update(&c, &data, 4);
++      CC_SHA1_Update(&c, &off, 1);
++      if (a->layout.type) {
++        uint64_t count = a->layout.num_elements;
++        size_t n = 0, elements = count * sizeof(a->elements[0]);
++        memcpy(layout, &a->layout.slot_mask, 4);
++        n = 4;
++        memcpy(layout + n, &count, wide ? 8 : 4);
++        n += wide ? 8 : 4;
++        memcpy(layout + n, a->elements, elements);
++        CC_SHA1(layout, (CC_LONG)(n + elements), digest);
++        CC_SHA1_Update(&c, digest, 20);
++      }
++    }
++    CC_SHA1_Final(digest, &c);
++    if (!memcmp(digest, wanted, 20))
++      return true;
++  }
++  return false;
++}
++
++static bool
++color_format(uint32_t f) {
++  static const uint16_t known[] = {0,  1,  10, 11, 12, 13, 14, 20, 22, 23, 24, 25,  30,  31,  32,  33,  34,  40,  41,  42,  43,  53,  54,  55, 60,
++                                   62, 63, 64, 65, 70, 71, 72, 73, 74, 80, 81, 90,  91,  92,  93,  94,  103, 104, 105, 110, 112, 113, 114, 115, 123,
++                                   124, 125};
++  for (size_t i = 0; i < sizeof(known) / sizeof(*known); i++)
++    if (known[i] == f)
++      return true;
++  return false;
++}
++
++static bool
++settings_fit(const struct WMTRenderPipelineInfo *p) {
++#define FLAG(field) (*(const uint8_t *)&p->field <= 1)
++  for (int i = 0; i < 8; i++) {
++    if (!color_format(ORIGINAL_FORMAT(p->colors[i].pixel_format)) || p->colors[i].rgb_blend_operation > WMTBlendOperationMax ||
++        p->colors[i].alpha_blend_operation > WMTBlendOperationMax || p->colors[i].src_rgb_blend_factor > WMTBlendFactorOneMinusSource1Alpha ||
++        p->colors[i].dst_rgb_blend_factor > WMTBlendFactorOneMinusSource1Alpha || p->colors[i].src_alpha_blend_factor > WMTBlendFactorOneMinusSource1Alpha ||
++        p->colors[i].dst_alpha_blend_factor > WMTBlendFactorOneMinusSource1Alpha || p->colors[i].write_mask > 15 || !FLAG(colors[i].blending_enabled))
++      return false;
++  }
++  uint32_t d = ORIGINAL_FORMAT(p->depth_pixel_format), s = ORIGINAL_FORMAT(p->stencil_pixel_format), n = p->raster_sample_count;
++  return (d == 0 || d == 250 || d == 252 || d == 255 || d == 260) && (s == 0 || s == 253 || s == 255 || s == 260 || s == 261 || s == 262) &&
++         (n == 1 || n == 2 || n == 4 || n == 8) && FLAG(alpha_to_coverage_enabled) && FLAG(logic_operation_enabled) && FLAG(rasterization_enabled) &&
++         FLAG(support_indirect_command_buffers) && p->logic_operation <= WMTLogicOperationOrInverted &&
++         p->input_primitive_topology <= WMTPrimitiveTopologyClassTriangle && p->tessellation_partition_mode <= WMTTessellationPartitionModeFractionalEven &&
++         p->tessellation_output_winding_order <= WMTWindingCounterClockwise &&
++         p->tessellation_factor_step <= WMTTessellationFactorStepFunctionPerPatchAndPerInstance && p->max_tessellation_factor <= 64;
++#undef FLAG
++}
++
++/* the language version this Mac's DXMT translates to (src/dxmt/dxmt_device.cpp); it is not part of the name */
++static uint32_t
++language(void) {
++  if (@available(macOS 15, *))
++    if ([device supportsFamily:MTLGPUFamilyApple7])
++      return SM50_SHADER_METAL_320;
++  return SM50_SHADER_METAL_310;
++}
++
++static void
++read_line(NSString *line) {
++  NSArray *w = [line componentsSeparatedByString:@" "];
++  if (seen.count > MAX_RECIPES || [seen containsObject:line] || w.count < 4)
++    return;
++  if ([w[0] isEqual:@"V"] && [w[1] length] == 40 && plain_name(w[2]) && [[w[2] substringWithRange:NSMakeRange(3, 8)] isEqual:[w[1] substringToIndex:8]]) {
++    struct args a;
++    NSString *args = [line substringFromIndex:2 + 40 + 1 + 52];
++    if (variants[w[2]] || !read_args(args, &a) || !name_fits(w[2], &a))
++      return;
++    if (a.common.metal_version != language()) { /* made on another macOS */
++      a.common.metal_version = language();
++      args = write_args(a.first);
++    }
++    if (!common.type)
++      common = a.common;
++    add_variant(w[1], w[2], args);
++  } else if ([w[0] isEqual:@"R"] && w.count == 4) {
++    struct WMTRenderPipelineInfo info;
++    if (!unhex(w[3], &info, sizeof(info)) || !settings_fit(&info) || ![w[1] hasPrefix:@"vs_"] || !([w[2] isEqual:@"-"] || [w[2] hasPrefix:@"ps_"]))
++      return;
++    info = settings(&info);
++    add_pipeline(line, &info, w[1], [w[2] isEqual:@"-"] ? nil : w[2]);
++  } else
++    return;
++  [seen addObject:line];
++}
++
++static NSString *
++program_name(void) {
++  /* TEB -> PEB -> ProcessParameters -> ImagePathName, at their fixed 64-bit offsets */
++  extern void *NtCurrentTeb(void);
++  uint8_t *teb = NtCurrentTeb(), *peb = teb ? *(uint8_t **)(teb + 0x60) : NULL, *params = peb ? *(uint8_t **)(peb + 0x20) : NULL;
++  if (!params)
++    return nil;
++  uint16_t bytes = *(uint16_t *)(params + 0x60);
++  const unichar *text = *(const unichar **)(params + 0x68);
++  if (!text || !bytes)
++    return nil;
++  NSString *path = [NSString stringWithCharacters:text length:bytes / 2];
++  NSString *name = [[path componentsSeparatedByString:@"\\"].lastObject lowercaseString];
++  return name.length && name.length < 200 && [name rangeOfString:@"/"].location == NSNotFound ? name : nil;
++}
++
++/* the most a list may weigh: Deadlock's is under 1 MB */
++#define MAX_FILE (16 << 20)
++
++static NSString *
++read_list(NSString *path) {
++  if ([[NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] fileSize] > MAX_FILE)
++    return nil;
++  NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
++  if (![text hasPrefix:@HEADER "\n"])
++    return nil;
++  for (NSString *line in [text componentsSeparatedByString:@"\n"])
++    read_line(line);
++  return text;
++}
++
++static void *work(void *);
++
++/* ---- progress, for Kida's launch screen ---- */
++
++static _Atomic int fresh; /* shaders and pipelines that really had to be made: few when the caches are full */
++static char *progress_path;
++
++/* Four times a second while the game loads: "kida-progress 1 <pid> <done> <all> <fresh> <busy>" in <game.exe>.progress */
++static void *
++report(void *unused) {
++  char temporary[PATH_MAX];
++  snprintf(temporary, sizeof(temporary), "%s.new", progress_path);
++  pthread_setname_np("kida progress");
++  for (int i = 0; i < 4 * 120 && !off; i++) {
++    int done = 0, all = 0;
++    bool busy = false;
++    usleep(250000);
++    if (!take())
++      break;
++    @autoreleasepool {
++      busy = codes.count || builds.count;
++      for (Variant *v in variants.objectEnumerator) {
++        all++;
++        done += v->state >= DONE;
++        busy |= v->state == RUNNING;
++      }
++      for (Pipeline *p in pipelines.objectEnumerator) {
++        all++;
++        done += p->state >= DONE;
++        busy |= p->state == RUNNING;
++      }
++    }
++    pthread_mutex_unlock(&lock);
++    FILE *f = fopen(temporary, "w");
++    if (!f)
++      break;
++    fprintf(f, "kida-progress 1 %d %d %d %d %d\n", getpid(), done, all, (int)fresh, busy);
++    fclose(f);
++    rename(temporary, progress_path);
++  }
++  unlink(progress_path);
++  return NULL;
++}
++
++static bool
++on(void) {
++  static bool enabled;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    const char *folder = getenv("KIDA_RECIPES");
++    if (!folder || *folder != '/')
++      return;
++    @autoreleasepool {
++      NSString *name = program_name();
++      if (!name)
++        return;
++      for (NSString *no in @[ @"all", name ]) /* switched off by the player, or by Kida for this game */
++        if ([NSFileManager.defaultManager fileExistsAtPath:[NSString stringWithFormat:@"%s/off/%@", folder, no]])
++          return;
++      device = MTLCreateSystemDefaultDevice();
++      variants = [[NSMutableDictionary alloc] init];
++      by_shader = [[NSMutableDictionary alloc] init];
++      pipelines = [[NSMutableDictionary alloc] init];
++      shader_shas = [[NSMutableDictionary alloc] init];
++      seen = [[NSMutableSet alloc] init];
++      noted = [[NSMutableSet alloc] init];
++      codes = [[NSMutableArray alloc] init];
++      builds = [[NSMutableArray alloc] init];
++      NSString *path = [[NSString stringWithUTF8String:folder] stringByAppendingPathComponent:[name stringByAppendingString:@".txt"]];
++      [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
++      const char *shipped = getenv("KIDA_SHIPPED_RECIPES"); /* folders with lists from Kida, with : between them; only read */
++      bool listed = false;
++      for (NSString *from in [shipped ? [NSString stringWithUTF8String:shipped] : @"" componentsSeparatedByString:@":"])
++        if ([from hasPrefix:@"/"])
++          listed |= read_list([from stringByAppendingPathComponent:path.lastPathComponent]) != nil;
++      const char *when = getenv("KIDA_PREPARE");
++      if (when && !strcmp(when, "listed") && !listed) {
++        /* no list from Kida for this game: leave it alone, or only watch if the player shares lists */
++        if (![NSFileManager.defaultManager fileExistsAtPath:[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"watch"]]) {
++          device = nil;
++          return;
++        }
++        watching = true;
++      }
++      NSString *text = read_list(path);
++      bool known = text != nil;
++      if (known)
++        [noted addObjectsFromArray:[text componentsSeparatedByString:@"\n"]];
++      file = fopen(path.fileSystemRepresentation, known ? "a" : "w");
++      if (file && !known)
++        fputs(HEADER "\n", file);
++      else if (file && ![text hasSuffix:@"\n"])
++        fputc('\n', file); /* the last run stopped in the middle of a line */
++    }
++    if (!device)
++      return; /* off for this game */
++    if (shader_log_on())
++      shader_note('N', now_ms(), "known: %lu shaders, %lu pipelines%s", (unsigned long)variants.count, (unsigned long)pipelines.count, watching ? ", only watching" : "");
++    if (watching) {
++      enabled = file != NULL;
++      return;
++    }
++    if (@available(macOS 13.3, *))
++      if (!getenv("KIDA_ONE_QUEUE"))
++        device.shouldMaximizeConcurrentCompilation = YES;
++    if (shader_log_on())
++      shader_note('N', now_ms(), "compiles at once: %lu", (unsigned long)device.maximumConcurrentCompilationTaskCount);
++    int cores = 4;
++    size_t size = sizeof(cores);
++    sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, NULL, 0);
++    int threads = getenv("KIDA_THREADS") ? atoi(getenv("KIDA_THREADS")) : cores >= 8 ? 4 : cores >= 6 ? 3 : 2;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, 8 << 20);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, -5);
++    for (int i = 0; i < threads; i++) {
++      pthread_t t;
++      enabled |= !pthread_create(&t, &attr, work, NULL);
++    }
++    if (enabled && pipelines.count >= 50) { /* less than that is over before anyone could read it */
++      pthread_t t;
++      NSString *path = [NSString stringWithFormat:@"%s/%@.progress", folder, program_name()];
++      progress_path = strdup(path.fileSystemRepresentation);
++      pthread_create(&t, &attr, report, NULL);
++    }
++    pthread_attr_destroy(&attr);
++  });
++  return enabled;
++}
++
++/* ---- the workers ---- */
++
++static sqlite3 *
++open_cache(NSString *path, sqlite3_stmt **get, sqlite3_stmt **set, uint64_t version) {
++  sqlite3 *db = NULL;
++  if (sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, NULL) == SQLITE_OK) {
++    sqlite3_busy_timeout(db, 2000);
++    sqlite3_exec(db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
++    if (sqlite3_prepare_v2(db, [NSString stringWithFormat:@"SELECT value FROM cache_%llu WHERE key = ?;", version].UTF8String, -1, get, NULL) == SQLITE_OK &&
++        sqlite3_prepare_v2(db, [NSString stringWithFormat:@"INSERT OR IGNORE INTO cache_%llu (key, value) VALUES (?, ?);", version].UTF8String, -1, set, NULL) == SQLITE_OK)
++      return db;
++  }
++  sqlite3_finalize(*get);
++  sqlite3_finalize(*set);
++  sqlite3_close(db);
++  *get = *set = NULL;
++  return NULL;
++}
++
++/* called with the lock held */
++static void
++ready(Variant *v) {
++  if (watching)
++    return;
++  for (Pipeline *p in v->pipelines)
++    if (p->state == WAITING && p->vertex->function && (!p->fragment || p->fragment->function)) {
++      p->state = QUEUED;
++      [builds addObject:p];
++      pthread_cond_signal(&more);
++    }
++}
++
++static uint32_t
++program_type(NSData *code) {
++  const uint8_t *b = code.bytes;
++  size_t n = code.length;
++  uint32_t count, at, size, version;
++  if (n < 32 || memcmp(b, "DXBC", 4))
++    return UINT32_MAX;
++  memcpy(&count, b + 28, 4);
++  for (uint32_t i = 0; i < count && 32 + (size_t)i * 4 + 4 <= n; i++) {
++    memcpy(&at, b + 32 + i * 4, 4);
++    if ((size_t)at + 12 > n)
++      break;
++    if (!memcmp(b + at, "SHEX", 4) || !memcmp(b + at, "SHDR", 4)) {
++      memcpy(&version, b + at + 8, 4);
++      return version >> 16;
++    }
++  }
++  return UINT32_MAX;
++}
++
++static void
++build(Pipeline *p) {
++  struct WMTRenderPipelineInfo info = p->info;
++  info.vertex_function = (obj_handle_t)p->vertex->function;
++  info.fragment_function = p->fragment ? (obj_handle_t)p->fragment->function : 0;
++  @try {
++    MTLRenderPipelineDescriptor *d = render_pipeline_descriptor(&info);
++    [[device newRenderPipelineStateWithDescriptor:d error:nil] release];
++    [d release];
++  } @catch (id e) { /* a combination Metal refuses: the game never asks for it */
++  }
++}
++
++static void
++build_compute(Variant *v) {
++  struct WMTComputePipelineInfo info = {0};
++  info.compute_function = (obj_handle_t)v->function;
++  info.tgsize_is_multiple_of_sgwidth = v->multiple;
++  info.immutable_buffers = (1 << 29) | (1 << 30);
++  MTLComputePipelineDescriptor *d = compute_pipeline_descriptor(&info);
++  [[device newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:nil] release];
++  [d release];
++}
++
++static void *
++work(void *unused) {
++  sqlite3 *db = NULL;
++  sqlite3_stmt *get = NULL, *set = NULL;
++  pthread_setname_np("kida shaders ahead");
++  pthread_mutex_lock(&lock);
++  for (;;) {
++    while (off || urgent || (!builds.count && !codes.count))
++      pthread_cond_wait(&more, &lock);
++    @autoreleasepool {
++      if (builds.count) {
++        Pipeline *p = [[builds.firstObject retain] autorelease];
++        [builds removeObjectAtIndex:0];
++        if (p->state != QUEUED)
++          continue;
++        p->state = RUNNING;
++        pthread_mutex_unlock(&lock);
++        double t = now_ms();
++        build(p);
++        if (now_ms() - t > 3)
++          fresh++; /* Apple's own cache answers faster than that */
++        if (shader_log_on())
++          shader_note('b', t, "%s %s", p->vertex->name.UTF8String, p->fragment ? p->fragment->name.UTF8String : "-");
++        pthread_mutex_lock(&lock);
++        p->state = DONE;
++        pthread_cond_broadcast(&changed);
++        continue;
++      }
++      Code *code = [[codes.firstObject retain] autorelease];
++      Variant *v = code->variants.firstObject;
++      if (code->variants.count)
++        [code->variants removeObjectAtIndex:0];
++      if (!code->variants.count)
++        [codes removeObject:code];
++      if (!v || v->state != QUEUED)
++        continue;
++      v->state = RUNNING;
++      NSString *path = [[cache_path retain] autorelease];
++      uint64_t version = cache_version;
++      pthread_mutex_unlock(&lock);
++
++      double t = shader_log_on() ? now_ms() : 0;
++      if (!db && path)
++        db = open_cache(path, &get, &set, version);
++      uint8_t key[40];
++      CC_SHA1(code->bytes.bytes, (CC_LONG)code->bytes.length, key);
++      bool keyed = unhex([v->name substringFromIndex:12], key + 20, 20);
++      dispatch_data_t data = NULL;
++      sm50_bitcode_t bitcode = NULL;
++      if (db && keyed) {
++        sqlite3_bind_blob(get, 1, key, sizeof(key), SQLITE_STATIC);
++        if (sqlite3_step(get) == SQLITE_ROW)
++          data = dispatch_data_create(sqlite3_column_blob(get, 0), sqlite3_column_bytes(get, 0), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++        sqlite3_reset(get);
++      }
++      if (!data || v->compute) {
++        struct args a;
++        sm50_shader_t shader = NULL;
++        sm50_error_t error = NULL;
++        struct MTL_SHADER_REFLECTION reflection;
++        if (read_args(v->args, &a) && !SM50Initialize(code->bytes.bytes, code->bytes.length, &shader, &reflection, &error)) {
++          v->multiple = v->compute && (reflection.ThreadgroupSize[0] * reflection.ThreadgroupSize[1] * reflection.ThreadgroupSize[2]) % 32 == 0;
++          if (!data && !SM50Compile(shader, a.first, v->name.UTF8String, &bitcode, &error) && bitcode) {
++            struct SM50_COMPILED_BITCODE made;
++            SM50GetCompiledBitcode(bitcode, &made);
++            data = dispatch_data_create(made.Data, made.Size, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++            fresh++;
++            if (db && keyed) {
++              sqlite3_bind_blob(set, 1, key, sizeof(key), SQLITE_STATIC);
++              sqlite3_bind_blob(set, 2, made.Data, (int)made.Size, SQLITE_STATIC);
++              sqlite3_step(set);
++              sqlite3_reset(set);
++              sqlite3_clear_bindings(set);
++            }
++          }
++          SM50Destroy(shader);
++        }
++        if (error)
++          SM50FreeError(error);
++      }
++      id<MTLFunction> function = nil;
++      if (data) {
++        id<MTLLibrary> library = [device newLibraryWithData:data error:nil];
++        function = [library newFunctionWithName:v->name];
++        [library release];
++        dispatch_release(data);
++      }
++
++      if (t)
++        shader_note('t', t, "%s", v->name.UTF8String);
++      pthread_mutex_lock(&lock);
++      v->bitcode = bitcode;
++      v->state = function ? DONE : TAKEN;
++      if (!v->function)
++        v->function = function;
++      else
++        [function release];
++      pthread_cond_broadcast(&changed);
++      if (v->function)
++        ready(v);
++      if (v->compute && function) {
++        pthread_mutex_unlock(&lock);
++        build_compute(v);
++        pthread_mutex_lock(&lock);
++      }
++    }
++  }
++  return NULL;
++}
++
++/* ---- called by the bridge ---- */
++
++void
++ahead_urgent(int change) {
++  if (!on() || watching)
++    return;
++  if (!take())
++    return;
++  urgent += change;
++  if (!urgent)
++    pthread_cond_broadcast(&more);
++  pthread_mutex_unlock(&lock);
++}
++
++void
++ahead_cache_opened(NSString *path, uint64_t version) {
++  if (!on())
++    return;
++  if (!take())
++    return;
++  if (!cache_path) {
++    cache_path = [path copy];
++    cache_version = version;
++  }
++  pthread_mutex_unlock(&lock);
++}
++
++void
++ahead_shader(sm50_shader_t shader, const void *bytes, size_t size) {
++  if (!on())
++    return;
++  @autoreleasepool {
++    uint8_t digest[20];
++    CC_SHA1(bytes, (CC_LONG)size, digest);
++    NSString *sha = hex(digest, 20);
++    if (!take())
++      return;
++    shader_shas[@((uintptr_t)shader)] = sha;
++    if (watching) {
++      pthread_mutex_unlock(&lock);
++      return;
++    }
++    NSMutableArray *todo = [NSMutableArray array];
++    for (Variant *v in by_shader[sha])
++      if (v->state == WAITING)
++        [todo addObject:v];
++    if (plain_compute && !by_shader[sha]) {
++      NSData *code = [NSData dataWithBytesNoCopy:(void *)bytes length:size freeWhenDone:NO];
++      if (program_type(code) == 5) {
++        /* a compute shader has only one form, so it can be made without a recipe */
++        struct SM50_SHADER_COMMON_DATA c = common;
++        if (!c.type) {
++          c.type = SM50_SHADER_COMMON;
++          if (@available(macOS 15, *))
++            c.metal_version = SM50_SHADER_METAL_320;
++          else
++            c.metal_version = SM50_SHADER_METAL_310;
++        }
++        c.next = NULL;
++        uint32_t flags = c.flags;
++        CC_SHA1(&flags, sizeof(flags), digest);
++        NSString *name = [NSString stringWithFormat:@"cs_%@_%@", [sha substringToIndex:8], hex(digest, 20)];
++        if (!variants[name])
++          [todo addObject:add_variant(sha, name, write_args((void *)&c))];
++      }
++    }
++    if (todo.count) {
++      Code *code = [[Code alloc] init];
++      code->bytes = [[NSData alloc] initWithBytes:bytes length:size];
++      code->variants = [todo mutableCopy];
++      for (Variant *v in todo) {
++        v->state = QUEUED;
++        v->compute = [v->name hasPrefix:@"cs_"];
++      }
++      [codes addObject:code];
++      [code release];
++      pthread_cond_broadcast(&more);
++    }
++    pthread_mutex_unlock(&lock);
++  }
++}
++
++void
++ahead_shader_gone(sm50_shader_t shader) {
++  if (!on())
++    return;
++  if (!take())
++    return;
++  @autoreleasepool {
++    [shader_shas removeObjectForKey:@((uintptr_t)shader)];
++  }
++  pthread_mutex_unlock(&lock);
++}
++
++bool
++ahead_translation(
++    sm50_shader_t shader, const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args, const char *cname, sm50_bitcode_t *out
++) {
++  if (!on())
++    return false;
++  bool made = false;
++  @autoreleasepool {
++    NSString *name = [NSString stringWithUTF8String:cname], *text = plain_name(name) ? write_args(args) : nil;
++    if (!take())
++      return false;
++    for (const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *a = args; a; a = a->next) {
++      if (a->type == SM50_SHADER_COMMON && common.metal_version != ((struct SM50_SHADER_COMMON_DATA *)a)->metal_version)
++        common = *(struct SM50_SHADER_COMMON_DATA *)a;
++      if (a->type == SM50_SHADER_ROOT_SIGNATURE || a->type == SM50_SHADER_ROOT_SIGNATURE2)
++        plain_compute = false; /* DirectX 12 compute shaders do have several forms */
++    }
++    NSString *sha = shader_shas[@((uintptr_t)shader)];
++    if (text && sha) {
++      Variant *v = variants[name];
++      if (v && [v->args isEqual:text]) {
++        wait_for((const int *)&v->state, RUNNING);
++        if (v->bitcode) {
++          *out = v->bitcode;
++          v->bitcode = NULL;
++          made = true;
++        }
++        v->state = TAKEN;
++      } else if (!v)
++        (v = add_variant(nil, name, text))->state = TAKEN;
++      note([NSString stringWithFormat:@"V %@ %@%@", sha, name, text]);
++    }
++    pthread_mutex_unlock(&lock);
++  }
++  return made;
++}
++
++void
++ahead_function(const char *cname, id<MTLFunction> function) {
++  if (!function || !on() || watching)
++    return;
++  @autoreleasepool {
++    NSString *name = [NSString stringWithUTF8String:cname];
++    if (!take())
++      return;
++    Variant *v = variants[name];
++    if (v && v->sha)
++      note([NSString stringWithFormat:@"V %@ %@%@", v->sha, name, v->args]);
++    if (v) {
++      if (v->state == WAITING || v->state == QUEUED)
++        v->state = TAKEN; /* it came out of the cache: nothing left to translate */
++      if (!v->function) {
++        v->function = [function retain];
++        ready(v);
++      }
++    }
++    pthread_mutex_unlock(&lock);
++  }
++}
++
++void
++ahead_render_pipeline(const struct WMTRenderPipelineInfo *info) {
++  if (!info->vertex_function || !on())
++    return;
++  @autoreleasepool {
++    NSString *vertex = [(id<MTLFunction>)info->vertex_function name];
++    NSString *fragment = info->fragment_function ? [(id<MTLFunction>)info->fragment_function name] : nil;
++    if (!plain_name(vertex) || (fragment && !plain_name(fragment)))
++      return;
++    struct WMTRenderPipelineInfo plain = settings(info);
++    NSString *line = [NSString stringWithFormat:@"R %@ %@ %@", vertex, fragment ?: @"-", hex(&plain, sizeof(plain))];
++    if (!take())
++      return;
++    Pipeline *p = pipelines[line];
++    if (p) {
++      wait_for((const int *)&p->state, RUNNING);
++      p->state = TAKEN;
++    } else
++      add_pipeline(line, &plain, vertex, fragment)->state = TAKEN;
++    note(line);
++    pthread_mutex_unlock(&lock);
++  }
++}
+--- /dev/null
++++ b/src/winemetal/unix/ahead.h
+@@ -0,0 +1,26 @@
++/* Prepares shaders before their first draw. On when $KIDA_RECIPES names a folder; keeps one small text file per game there.
++ * The file holds only names, numbers and settings, never shader code: the code always comes from the running game. */
++#pragma once
++#import <Metal/Metal.h>
++#include "../winemetal.h"
++#include "airconv_public.h"
++
++void ahead_cache_opened(NSString *path, uint64_t version);
++/* the game handed over a shader */
++void ahead_shader(sm50_shader_t shader, const void *code, size_t size);
++void ahead_shader_gone(sm50_shader_t shader);
++/* a draw needs a translation: true if it was made ahead (waits if it is being made right now) */
++bool ahead_translation(
++    sm50_shader_t shader, const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args, const char *name, sm50_bitcode_t *out
++);
++/* +1 before the game itself has something made, -1 after */
++void ahead_urgent(int change);
++void ahead_function(const char *name, id<MTLFunction> function);
++/* a draw needs a pipeline: notes the recipe, and waits if the same one is being built right now */
++void ahead_render_pipeline(const struct WMTRenderPipelineInfo *info);
++/* in winemetal_unix.c */
++MTLRenderPipelineDescriptor *render_pipeline_descriptor(const struct WMTRenderPipelineInfo *info);
++MTLComputePipelineDescriptor *compute_pipeline_descriptor(const struct WMTComputePipelineInfo *info);
++bool shader_log_on(void);
++double now_ms(void);
++void shader_note(char kind, double start, const char *format, ...);

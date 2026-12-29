@@ -18,6 +18,8 @@ Windows games, at home on your Mac.
 - **Setups** share your settings for a game as a link
 - **Living library** plays a short silent preview when you stop on a cover
 - **Make it smooth** tries different frame limits while you play and keeps the steadiest one
+- **Smoother first matches**: prepares a game's graphics while it loads, so it stutters less the first time you play. Deadlock is the first game with it. Players can choose to share what their games need, so more games follow
+- **More than one Steam account**, and each game can open with its own
 - **Controller layouts** for each game: change buttons, dead zones, sensitivity and triggers, test and calibrate your controller, and let Kida switch layouts by itself
 - **Quick launcher**: press Control-Option-K anywhere, type a game and press Return
 - Couch mode with controller support
@@ -50,6 +52,7 @@ Kida runs games with [Wine](https://www.winehq.org) and [DXMT](https://github.co
 | [`0002-dxmt-restore-nan-varyings.patch`](changes/0002-dxmt-restore-nan-varyings.patch) | DXMT 0.81: fixes some color issues |
 | [`0003-dxmt-frame-stats.patch`](changes/0003-dxmt-frame-stats.patch) | DXMT 0.81: live frame stats and frame limit |
 | [`0004-winebus-controller-layouts.patch`](changes/0004-winebus-controller-layouts.patch) | Wine 11.23: controller layouts |
+| [`0005-dxmt-shaders-ahead.patch`](changes/0005-dxmt-shaders-ahead.patch) | DXMT 0.81: prepares shaders while a game loads |
 
 The complete source code for Wine, wine-staging and DXMT is attached to every [release](https://github.com/1starxvi/kida/releases). The `build` folder has the scripts used to build the changed parts. All licenses are in [`NOTICES.txt`](NOTICES.txt) and inside the app. Kida's own app code isn't published here.
 

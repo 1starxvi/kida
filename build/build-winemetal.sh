@@ -13,7 +13,7 @@ for f in src/airconv/*.cpp src/airconv/nt/*.cpp src/airconv/transforms/*.cpp lib
   while (( ${#jobstates} >= 8 )); do sleep 0.1; done
 done
 wait
-for f in winemetal_unix cache; do clang $C -Iinclude -Isrc/airconv -Isrc/winemetal -ObjC -c src/winemetal/unix/$f.c -o $B/obj/$f.o; done
+for f in winemetal_unix cache ahead; do clang $C -Iinclude -Isrc/airconv -Isrc/winemetal -ObjC -c src/winemetal/unix/$f.c -o $B/obj/$f.o; done
 clang++ -arch x86_64 -mmacosx-version-min=14.0 -dynamiclib -o $B/winemetal.so $B/obj/*.o -L$L/lib $(grep -oE "'-lLLVM[A-Za-z0-9]+'" src/airconv/meson.build | tr -d "'") \
   -Wl,-install_name,@rpath/winemetal.so -Wl,-dead_strip -Wl,-rpath,@loader_path/ -Wl,-rpath,@loader_path/../../ $W/dlls/winemac.drv/winemac.so $W/dlls/ntdll/ntdll.so \
   -weak_framework CoreFoundation -weak_framework Metal -framework MetalFX -weak_framework Foundation -weak_framework CoreGraphics -weak_framework QuartzCore -weak_framework ColorSync -weak_framework Cocoa -lsqlite3 -lz -lcurses -lxml2
